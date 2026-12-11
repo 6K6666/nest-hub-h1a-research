@@ -18,6 +18,10 @@ Research snapshot: 2026-10-22. At the last read-only check, the retail Hub was i
 | Not found | The project has no authentic retail H1A OTA, update manifest, ZBI, vbmeta, or product boot-argument dump. | The product-bundle search covers specific public snapshots. It doesn't rule out private or archived images. |
 | Not found in one public snapshot | The Fuchsia product-bundle catalog for `33.20260913.4.1` lists nine bundles, with no `astro` or `estelle` entry. | This result covers that snapshot. It doesn't rule out private or archived images. |
 | Reported, unverified | A Reddit user says a demo H1A booted postmarketOS from internal storage with its touchscreen & Wi-Fi working. | The public thread has no transcript, boot files, hashes, or repeatable procedure. Another commenter reported no retail success. |
+| Observed on retail hardware (2026-12-11) | A retail H1A can be joined to a Wi-Fi network with **zero Google account involved**, via its own local, unauthenticated setup API (the same one the Home app uses for first-time pairing). Full reproducible method below. | This is a network-join method only. It doesn't bypass boot verification, doesn't grant shell/debug access, and the device remains functionally gated — see the next two rows. |
+| Observed on retail hardware (2026-12-11) | The moment Wi-Fi is actually saved (`wpa_configured` flips to `true`), the local setup API locks back down — same 403 responses whether or not any account has ever claimed the device. Confirmed by deliberately unlinking an already-configured unit from its Google account (Home app → Remove device) and finding zero change in the API's behavior. | The gate tracks "is Wi-Fi configured," not "is an account linked." Account status and network-join status are independent variables; conflating them produces wrong conclusions. |
+| Observed on retail hardware (2026-12-11) | Once joined to Wi-Fi, an unclaimed H1A behaves like a fully normal Cast receiver for every layer *except* content rendering: it advertises itself over `_googlecast._tcp` mDNS, answers Cast protocol status/volume queries, and accepts media-load commands that populate a real `content_id` and reach a real player state (`PAUSED`, not `UNKNOWN`) — but nothing ever renders to the display, with or without audio, with or without a discovery-based vs. direct-IP cast path. The device's own on-device Assistant corroborates this independently: a pure-computation voice query ("what's 1+1") works with no login, while an explicit image request ("show me a picture of an elephant") gets an explicit "log into the Google Home app" response. | Confirms the account gate is narrowly scoped to visual content rendering specifically, not to network access, discovery, or protocol-level control, which all work fully unauthenticated. Doesn't identify the exact mechanism enforcing the gate (e.g., a server-side token check vs. an on-device compositor permission) — that would need further investigation, likely at the Fuchsia component level. |
+| Observed on retail hardware (2026-12-11) | This unit's physical mic-mute control is a slider, not a button — the documented "hold the mic-mute button 15 seconds" reset method (attributed to the original Home Hub by at least one third-party guide) does not apply as described. The method that worked: hold both volume buttons simultaneously until the reset countdown appears, the same combo some sources document for the 2nd-gen Nest Hub. | Single-unit observation. Hardware revisions may vary; worth confirming on other H1A units before treating as universal. |
 
 ## The retail boot barrier
 
@@ -34,6 +38,71 @@ The [Reddit post](https://www.reddit.com/r/homelab/comments/1wgepn7/i_turned_a_g
 Those accounts don't describe one reproducible boot chain. Other commenters asked for the Codex transcript, loader files, kernel, DTB, root filesystem, commands & hashes. A commenter who tried a retail H1A reported no success. Nothing in the thread establishes whether the demo unit used a different boot mode, provisioning, password state, or signed loader.
 
 The thread establishes that a claim was made. It doesn't establish a working retail procedure.
+
+## Zero-account local Wi-Fi provisioning, and the content-rendering gate
+
+After a factory reset (volume-button combo — see evidence table), a retail H1A broadcasts its
+own open setup Wi-Fi network, same as any Chromecast-family device. Joining that network gets
+a client an address in the classic `192.168.255.x/29` scheme, with the device itself always at
+`192.168.255.249`.
+
+The device's local setup API (the same one at `/setup/*` on port 8008 that's locked down to
+403s once configured — see the USB-debug-interface section above) is **fully open and
+unauthenticated over TLS on port 8443, specifically while `wpa_configured` is false**. Plain
+HTTP on 8008 stays locked even here; the open window is TLS-only. This matches a reference
+implementation for general Chromecast/Google Home devices
+([gist](https://gist.github.com/1mm0rt41PC/78e134d43e5badf3cc999bdf33e1fdd5), forked from
+`interfect/castanet.sh`) — not previously confirmed against an H1A specifically, as far as this
+project found.
+
+**Method** (all against `https://192.168.255.249:8443`, TLS cert ignored/self-signed):
+
+1. `GET /setup/eureka_info` → JSON includes a bare-base64 `public_key` field (PKCS#1
+   `RSAPublicKey` DER). Wrap it as `-----BEGIN RSA PUBLIC KEY-----...-----END RSA PUBLIC
+   KEY-----`, then `openssl rsa -RSAPublicKey_in -in pkcs1.pem -pubout -out x509.pem` to get a
+   standard `SubjectPublicKeyInfo` PEM.
+2. `POST /setup/scan_wifi` (no body) to trigger a scan, then `GET /setup/scan_results` for the
+   target network's exact `wpa_auth`/`wpa_cipher` integers — don't assume defaults; they vary
+   per network and a wrong value here will likely cause a silent failure.
+3. Encrypt the Wi-Fi password with **RSA PKCS#1 v1.5 padding** (not OAEP) against the converted
+   key: `openssl pkeyutl -encrypt -pubin -inkey x509.pem -pkeyopt rsa_padding_mode:pkcs1`,
+   base64-encode the ciphertext with no line wrapping.
+4. `POST /setup/connect_wifi`, `Content-Type: application/json`:
+   `{"ssid": "<ssid>", "wpa_auth": <int>, "wpa_cipher": <int>, "enc_passwd": "<base64>"}`.
+5. **Immediately**, with no pause, `POST /setup/save_wifi`:
+   `{"keep_hotspot_until_connected": true}`.
+
+Step 5's timing matters and isn't mentioned in the reference gist: running steps 4 and 5 as two
+separate manual actions (even a few seconds apart) causes the device to tear down its setup
+hotspot as soon as step 4 succeeds, killing the connection before step 5's request lands. The
+result is a device that briefly reports `connected: true` with the right IP, but
+`wpa_configured: false` and a self-documenting counter —
+**`"num_connected_wifi_not_saved": 1`** in `eureka_info` — before it silently reverts to
+broadcasting its setup hotspot again within about a minute. Firing steps 4 and 5 back-to-back
+(e.g. chained in one shell invocation) avoids this and produces a persisted connection:
+`wpa_configured: true`, `connected: true`, confirmed stable on recheck.
+
+### What this does and doesn't get you
+
+Once joined this way, the device is functionally a normal, fully unauthenticated-at-every-
+protocol-layer Cast receiver — mDNS-discoverable, responsive to Cast status/volume queries,
+accepting of media-load commands — **except that nothing ever renders to the display**. Tested
+with both a static image and a video, both by direct IP and via real mDNS discovery
+(`catt scan` / `catt -d <name> cast <url>`): every attempt reaches a real player state
+(`content_id` populated, `player_state: PAUSED`, never `UNKNOWN` for the image case) but
+`is_stand_by` never leaves `true`, no video or audio output occurs, and the device reverts to
+its native `EurekaIdleScreen`/`Idle` app shortly after. The device's own, unmodified on-device
+Assistant corroborates this through a completely independent path: it answers pure-computation
+voice queries normally with no account attached, but an explicit image request either gets a
+spoken "log into the Google Home app" response, or — inconsistently — a verbal claim of success
+with no actual on-screen change at all.
+
+This project reads that as a deliberate, narrowly-scoped product boundary: Google appears to
+gate the content-*rendering* step specifically behind genuine account linkage, independent of
+network access, local API access, or protocol-level permissions, all of which remain fully
+open. It is not a boot-chain or signature-verification barrier like the ones documented
+elsewhere in this README — this is a live, running, otherwise-cooperative device that simply
+won't put anything on its own screen until it has an owner.
 
 ## Earlier H1A attempts and the H2 distinction
 
