@@ -18,6 +18,10 @@ Research snapshot: 2026-10-22. At the last read-only check, the retail Hub was i
 | Not found | The project has no authentic retail H1A OTA, update manifest, ZBI, vbmeta, or product boot-argument dump. | The product-bundle search covers specific public snapshots. It doesn't rule out private or archived images. |
 | Not found in one public snapshot | The Fuchsia product-bundle catalog for `33.20260913.4.1` lists nine bundles, with no `astro` or `estelle` entry. | This result covers that snapshot. It doesn't rule out private or archived images. |
 | Reported, unverified | A Reddit user says a demo H1A booted postmarketOS from internal storage with its touchscreen & Wi-Fi working. | The public thread has no transcript, boot files, hashes, or repeatable procedure. Another commenter reported no retail success. |
+| Observed on retail hardware (2026-12-14) | An UNCLAIMED retail H1A renders no caster content at all. A Cast receiver launches and the compositor switches to it (the panel goes to a blank white receiver canvas), and the device fetches the media URL (confirmed by a GET hitting a LAN HTTP server), but the media never paints — and a launched first-party app's own DOM UI (the YouTube receiver's sign-in/pairing screen) also stays blank. | The account claim is the render gate, not network/API access. Doesn't isolate the exact enforcement point (server-side token vs on-device compositor permission). |
+| Observed on retail hardware (2026-12-14) | Network/protocol fault-injection — HTTP flood + oversized/garbage payloads on 8008/8443, CastV2 protobuf fuzzing, bogus namespaces, rapid LAUNCH/STOP churn, many parallel connections — did not crash the device, reboot it, or open any new port (full re-scan identical to baseline; Fuchsia netsvc UDP still closed). | Fuchsia's component framework restarts crashed services. No network-reachable path to a debug/recovery/fastboot state. Doesn't cover hardware-level boot interruption. |
+| Observed on retail hardware (2026-12-14) | Once CLAIMED (linked to a Google account), the device casts normally: it renders a LAN-served image via the Default Media Receiver (`CC1AD845`), and an arbitrary HTTPS web page via DashCast (app `84912283`, custom namespace `urn:x-cast:com.madmod.dashcast`, message `{"url":"...","force":true}`). A LAN page must be HTTPS — the receiver is served over HTTPS and won't iframe plain HTTP (mixed content). | Requires a Google account. The webpage receiver is fetched from Google's cloud at launch. DashCast's own `reload_time` did not fire in testing — use page self-refresh instead. |
+| Observed on retail hardware (2026-12-14) | A Cast receiver loaded while online SURVIVES the internet being cut. With the device's WAN blocked at the router, a claimed unit kept fetching and displaying a self-refreshing LAN HTTPS page every ~10s for many consecutive cycles (verified in the LAN server's access log and confirmed on-panel). | Cold launch still needs WAN (receiver bundle is cloud-fetched). Only steady-state runs offline; a reboot needs a brief WAN window to re-launch. |
 
 ## The retail boot barrier
 
@@ -40,6 +44,66 @@ The thread establishes that a claim was made. It doesn't establish a working ret
 In a [2021 LibreELEC thread](https://forum.libreelec.tv/thread/24581-hacking-the-google-nest-hub/?postID=161040) & a related [Reddit thread](https://www.reddit.com/r/googlehome/comments/puru6r/hacking_the_google_nest_hub_firmware/), owners described failed Fastboot unlocking, signature rejection of custom recovery, password-protected Amlogic USB access, and UART output without an interactive prompt. Those are user reports, not an audit of every boot path.
 
 The public [`chipicopwn` project](https://github.com/frederic/chipicopwn) targets the second-generation Nest Hub, code-named Elaine. It isn't an H1A exploit and doesn't solve this boot chain.
+
+## The account claim is the render gate — and a working offline LAN-dashboard path
+
+As far as we can tell from public sources, this is the furthest anyone has documented turning a
+retail H1A into a useful local display. Summary of what gates what, and the workaround that works.
+
+**Unclaimed, nothing renders.** On a factory-reset H1A never linked to a Google account, every
+layer below content rendering works unauthenticated: Wi-Fi join (see the zero-account provisioning
+write-up), mDNS discovery, CastV2 status/volume, and media LOAD — which reaches a real `PAUSED`
+player state with the media actually fetched (confirmed by a GET hitting a LAN HTTP server). But
+nothing paints. The compositor *does* switch to the Cast receiver (the panel goes to the receiver's
+blank white canvas — so this is not the device refusing to yield the display), yet neither
+media-plane content (images/video) nor a launched first-party app's own DOM UI (the YouTube
+receiver's sign-in screen) ever renders. The device plays audio chimes and answers compute voice
+queries, but any visual content request is gated. Two independent paths — a from-scratch CastV2
+client and the device's own on-device Assistant — hit the identical wall. Conclusion: the render
+gate is the **account claim**, enforced above the Cast app layer, independent of network/API access.
+
+**It can't be crashed into a debug state from the network.** HTTP flooding, malformed-payload and
+CastV2 protobuf fuzzing, and rapid launch/stop churn produced no crash, no reboot, and no new open
+port (Fuchsia restarts individual components rather than exposing anything). A
+"crash-into-fastboot/recovery" path would require hardware-level boot interruption, not a network
+trigger.
+
+**Claimed, casting works — including arbitrary web pages.** Once linked to an account, the gate
+lifts. The device renders a LAN-served image via the Default Media Receiver (`CC1AD845`), and —
+more usefully — an arbitrary web page via DashCast (`84912283`, custom namespace
+`urn:x-cast:com.madmod.dashcast`, message `{"url":"...","force":true}`). Constraint: because the
+receiver is served over HTTPS, it won't embed a plain-HTTP page (mixed content), so a LAN dashboard
+must be served over HTTPS with a cert the device trusts.
+
+**The offline-dashboard finding (the useful part).** A Cast receiver fetches its app bundle from
+Google's cloud at *launch*, so a cold launch needs internet. But once loaded, the receiver and its
+page *persist* through an internet outage. Verified: launch DashCast at a LAN HTTPS page while
+online, then block the device's WAN at the router — it kept fetching and displaying a
+self-refreshing page from the LAN server every ~10 seconds, uninterrupted, with no internet. So a
+retail H1A can serve as a LAN dashboard that runs offline in steady state, needing internet only at
+launch/reboot.
+
+### Reproducible recipe (claimed device)
+
+1. Get a publicly-trusted TLS cert for a hostname you control without owning a domain:
+   `tailscale cert <node>.<tailnet>.ts.net` issues a real Let's Encrypt cert. (`ts.net` names
+   aren't in public DNS, so you fully control their resolution locally.)
+2. Serve your dashboard over HTTPS on a LAN host on the same L2 segment the device can reach, using
+   that cert. Make the page self-refresh (`<meta http-equiv="refresh" content="N">`) — don't rely
+   on DashCast's `reload_time` (it didn't fire in testing).
+3. Add a local DNS rewrite so the device resolves that hostname to the LAN host's IP (e.g. an
+   AdGuard/Pi-hole rewrite). Verify the device actually uses your resolver — some cast-family
+   devices hardcode public DNS; this H1A honored the local resolver, but confirm per device.
+4. With the device online, launch DashCast *fresh* (to change the URL on an already-running instance
+   you must STOP the session and relaunch) and push
+   `{"url":"https://<node>.<tailnet>.ts.net:<port>/","force":true}` on
+   `urn:x-cast:com.madmod.dashcast`.
+5. Optionally block the device's internet at the router afterward; it keeps displaying and reloading
+   from the LAN. A reboot needs a brief re-launch window with internet.
+
+**Limits:** requires a Google account (not a de-Googled solution); cold boot needs internet; cert
+renewal (~90 days) needs internet. This is a steady-state-offline workaround, not air-gapped. A
+fully de-Googled display remains a hardware-level problem (unverified).
 
 ## Open research tasks
 
